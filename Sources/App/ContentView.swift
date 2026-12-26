@@ -1,5 +1,32 @@
 import SwiftUI
+import UIKit
 import VRHandsCore
+import WebKit
+
+/// Hosts the hidden WKWebView behind the MetalView so takeSnapshot works while covered by Metal.
+public struct HiddenWebViewContainer: UIViewRepresentable {
+    public let webView: WKWebView
+
+    public init(webView: WKWebView) {
+        self.webView = webView
+    }
+
+    public func makeUIView(context: Context) -> UIView {
+        let container = UIView()
+        container.backgroundColor = .clear
+        container.isUserInteractionEnabled = false
+        webView.frame = CGRect(x: 0, y: 0, width: 920, height: 600)
+        container.addSubview(webView)
+        return container
+    }
+
+    public func updateUIView(_ uiView: UIView, context: Context) {
+        if webView.superview !== uiView {
+            webView.removeFromSuperview()
+            uiView.addSubview(webView)
+        }
+    }
+}
 
 @MainActor
 public final class VRSessionController: ObservableObject, InputProvider {
@@ -11,6 +38,10 @@ public final class VRSessionController: ObservableObject, InputProvider {
     public weak var renderer: Renderer?
 
     private var bodyDetector = BodyMotionDetector()
+    private var clockApp: ClockApp?
+    private var settingsApp: SettingsApp?
+    private var keyboardApp: VirtualKeyboard?
+    @Published public var browserApp: BrowserApp?
 
     @Published public var metrics = DebugSnapshot.empty
     @Published public var showDebug = true
@@ -31,6 +62,30 @@ public final class VRSessionController: ObservableObject, InputProvider {
         let tracker = handTracker
         arManager.onFrameCaptured = { frame in
             tracker.process(frame: frame, orientation: .up)
+        }
+
+        windowManager.onMenuAction = { [weak self] kind in
+            Task { @MainActor in
+                self?.openApp(kind)
+            }
+        }
+        windowManager.onWindowClick = { [weak self] win, uv in
+            Task { @MainActor in
+                guard let self else { return }
+                switch win.kind {
+                case .browser: self.browserApp?.handleClick(uv: uv)
+                case .settings: self.settingsApp?.handleClick(uv: uv)
+                case .keyboard: self.keyboardApp?.handleClick(uv: uv)
+                case .clock, .menu: break
+                }
+            }
+        }
+        windowManager.onWindowScroll = { [weak self] win, delta in
+            Task { @MainActor in
+                if win.kind == .browser {
+                    self?.browserApp?.scroll(delta: delta)
+                }
+            }
         }
 
         handTracker.onGestureEvents = { [weak self] events in
@@ -59,11 +114,59 @@ public final class VRSessionController: ObservableObject, InputProvider {
             )
             let state = self.bodyDetector.state
             renderer.currentBodyState = state.rawValue
+
+            // Apply adaptive thermal policy for 20+ minute stability.
+            let thermalLevel = Self.mapThermalState(ProcessInfo.processInfo.thermalState)
+            let adaptation = ThermalPolicy.adaptation(for: thermalLevel)
+            self.handTracker.setTargetHz(adaptation.handTrackingHz)
+            self.stereoSettings.update { settings in
+                if settings.internalResolutionScale > adaptation.resolutionScaleCap {
+                    settings.internalResolutionScale = adaptation.resolutionScaleCap
+                }
+            }
+
             if !events.isEmpty {
                 DispatchQueue.main.async {
                     self.currentBodyState = state
                 }
             }
+
+            DispatchQueue.main.async {
+                self.clockApp?.updateIfNeeded(bodyState: state.rawValue, thermalState: thermalLevel.rawValue)
+                self.browserApp?.setTargetFPS(adaptation.browserSnapshotFPS)
+                self.browserApp?.captureIfNeeded()
+            }
+        }
+    }
+
+    public func openApp(_ kind: WindowAppKind) {
+        guard let device = renderer?.device else { return }
+        let win = windowManager.openWindow(kind: kind, headPose: headPose)
+        switch kind {
+        case .clock:
+            clockApp = ClockApp(window: win, device: device)
+            clockApp?.updateIfNeeded(bodyState: currentBodyState.rawValue, thermalState: metrics.thermalState)
+        case .settings:
+            let app = SettingsApp(window: win, device: device, settingsStore: stereoSettings)
+            app.onCalibrateStanding = { [weak self] in self?.startStandingCalibration() }
+            app.onCalibrateHand40cm = { [weak self] in self?.handTracker.requestDepthCalibration40cm() }
+            settingsApp = app
+        case .browser:
+            let app = BrowserApp(window: win, device: device)
+            app.onRequestKeyboard = { [weak self] in
+                Task { @MainActor in
+                    self?.openApp(.keyboard)
+                }
+            }
+            browserApp = app
+        case .keyboard:
+            let kb = VirtualKeyboard(window: win, device: device)
+            kb.onAction = { [weak self] action in
+                self?.browserApp?.performKeyboardAction(action)
+            }
+            keyboardApp = kb
+        case .menu:
+            windowManager.togglePalmMenu(headPose: headPose, device: device)
         }
     }
 
@@ -88,6 +191,16 @@ public final class VRSessionController: ObservableObject, InputProvider {
     public func pause() {
         arManager.pause()
     }
+
+    private static func mapThermalState(_ state: ProcessInfo.ThermalState) -> AppThermalLevel {
+        switch state {
+        case .nominal: return .nominal
+        case .fair: return .fair
+        case .serious: return .serious
+        case .critical: return .critical
+        @unknown default: return .nominal
+        }
+    }
 }
 
 public struct ContentView: View {
@@ -97,6 +210,14 @@ public struct ContentView: View {
 
     public var body: some View {
         ZStack(alignment: .topLeading) {
+            // WKWebView hidden behind MetalView for live snapshot capture.
+            if let webView = controller.browserApp?.webView {
+                HiddenWebViewContainer(webView: webView)
+                    .frame(width: 920, height: 600)
+                    .opacity(0.01)
+                    .allowsHitTesting(false)
+            }
+
             MetalView(
                 arManager: controller.arManager,
                 handTracker: controller.handTracker,
@@ -141,23 +262,26 @@ public struct ContentView: View {
                     .background(.orange.opacity(0.75), in: Capsule())
                     .foregroundStyle(.white)
 
-                    Button("Calibrar 40cm") {
-                        controller.handTracker.requestDepthCalibration40cm()
-                    }
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(.blue.opacity(0.75), in: Capsule())
-                    .foregroundStyle(.white)
+                    Button("Web") { controller.openApp(.browser) }
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(.blue.opacity(0.75), in: Capsule())
+                        .foregroundStyle(.white)
 
-                    Button("Altura sentado") {
-                        controller.recalibrateSeated()
-                    }
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(.teal.opacity(0.75), in: Capsule())
-                    .foregroundStyle(.white)
+                    Button("Reloj") { controller.openApp(.clock) }
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(.green.opacity(0.75), in: Capsule())
+                        .foregroundStyle(.white)
+
+                    Button("Ajustes") { controller.openApp(.settings) }
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(.indigo.opacity(0.75), in: Capsule())
+                        .foregroundStyle(.white)
                 }
 
                 if controller.showDebug {
