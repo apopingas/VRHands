@@ -16,6 +16,11 @@ private struct ColorVertex {
     var color: SIMD4<Float>
 }
 
+private struct QuadVertex {
+    var position: SIMD3<Float>
+    var texCoord: SIMD2<Float>
+}
+
 private struct SceneUniforms {
     var mvp: simd_float4x4
 }
@@ -25,7 +30,7 @@ private let maxFramesInFlight = 3
 
 public final class Renderer: NSObject, MTKViewDelegate {
     private let logger = Logger(subsystem: "com.ejemplo.vrhands", category: "Renderer")
-    private let device: MTLDevice
+    public let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let passthrough: Passthrough
     private let lensDistortion: LensDistortion
@@ -33,11 +38,15 @@ public final class Renderer: NSObject, MTKViewDelegate {
     private let linePipeline: MTLRenderPipelineState?
     private let color3DPipeline: MTLRenderPipelineState?
     private let color3DOffscreenPipeline: MTLRenderPipelineState?
+    private let quad3DPipeline: MTLRenderPipelineState?
+    private let quad3DOffscreenPipeline: MTLRenderPipelineState?
     private let depthState: MTLDepthStencilState?
     private let inFlightSemaphore = DispatchSemaphore(value: maxFramesInFlight)
 
     private var overlayBuffers: [MTLBuffer] = []
     private var cubeBuffer: MTLBuffer?
+    private var quadBuffer: MTLBuffer?
+    private var cursorBuffer: MTLBuffer?
     private var currentBufferIndex = 0
 
     // Offscreen stereo eye atlas (side-by-side) + depth texture
@@ -48,10 +57,13 @@ public final class Renderer: NSObject, MTKViewDelegate {
     private let arManager: ARSessionManager
     private let handTracker: HandTracker
     public let stereoSettings: StereoCameraSettingsStore
+    public let windowManager: WindowManager
 
     private var testCubePosition = SIMD3<Float>(0, 0, -1.2)
     private var testCubeAnchored = false
     public var showTestCube = true
+    public var onFrameTick: ((HeadPose, MotionTelemetry, TimeInterval) -> Void)?
+    public var currentBodyState: String = "standing"
 
     private var lastFrameTime: CFTimeInterval = 0
     private var smoothedFPS: Double = 60.0
@@ -63,7 +75,8 @@ public final class Renderer: NSObject, MTKViewDelegate {
         metalView: MTKView,
         arManager: ARSessionManager,
         handTracker: HandTracker,
-        stereoSettings: StereoCameraSettingsStore
+        stereoSettings: StereoCameraSettingsStore,
+        windowManager: WindowManager
     ) {
         guard let device = metalView.device ?? MTLCreateSystemDefaultDevice(),
               let commandQueue = device.makeCommandQueue(),
@@ -76,6 +89,7 @@ public final class Renderer: NSObject, MTKViewDelegate {
         self.arManager = arManager
         self.handTracker = handTracker
         self.stereoSettings = stereoSettings
+        self.windowManager = windowManager
 
         metalView.device = device
         metalView.colorPixelFormat = .bgra8Unorm
@@ -84,16 +98,8 @@ public final class Renderer: NSObject, MTKViewDelegate {
         metalView.preferredFramesPerSecond = 60
         metalView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
-        self.passthrough = Passthrough(
-            device: device,
-            library: library,
-            pixelFormat: metalView.colorPixelFormat
-        )
-        self.lensDistortion = LensDistortion(
-            device: device,
-            library: library,
-            pixelFormat: metalView.colorPixelFormat
-        )
+        self.passthrough = Passthrough(device: device, library: library, pixelFormat: metalView.colorPixelFormat)
+        self.lensDistortion = LensDistortion(device: device, library: library, pixelFormat: metalView.colorPixelFormat)
 
         let pointDesc = MTLRenderPipelineDescriptor()
         pointDesc.label = "HandPointPipeline"
@@ -124,9 +130,20 @@ public final class Renderer: NSObject, MTKViewDelegate {
         c3dDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
         c3dDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         self.color3DPipeline = try? device.makeRenderPipelineState(descriptor: c3dDesc)
-
         c3dDesc.depthAttachmentPixelFormat = .depth32Float
         self.color3DOffscreenPipeline = try? device.makeRenderPipelineState(descriptor: c3dDesc)
+
+        let q3dDesc = MTLRenderPipelineDescriptor()
+        q3dDesc.label = "Quad3DPipeline"
+        q3dDesc.vertexFunction = library.makeFunction(name: "quad3DVertex")
+        q3dDesc.fragmentFunction = library.makeFunction(name: "quad3DFragment")
+        q3dDesc.colorAttachments[0].pixelFormat = metalView.colorPixelFormat
+        q3dDesc.colorAttachments[0].isBlendingEnabled = true
+        q3dDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        q3dDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        self.quad3DPipeline = try? device.makeRenderPipelineState(descriptor: q3dDesc)
+        q3dDesc.depthAttachmentPixelFormat = .depth32Float
+        self.quad3DOffscreenPipeline = try? device.makeRenderPipelineState(descriptor: q3dDesc)
 
         let depthDesc = MTLDepthStencilDescriptor()
         depthDesc.depthCompareFunction = .less
@@ -144,6 +161,25 @@ public final class Renderer: NSObject, MTKViewDelegate {
         self.cubeBuffer = device.makeBuffer(
             bytes: cubeVerts,
             length: MemoryLayout<ColorVertex>.stride * cubeVerts.count,
+            options: .storageModeShared
+        )
+
+        let quadVerts: [QuadVertex] = [
+            QuadVertex(position: SIMD3<Float>(-0.5, -0.5, 0), texCoord: SIMD2<Float>(0, 1)),
+            QuadVertex(position: SIMD3<Float>( 0.5, -0.5, 0), texCoord: SIMD2<Float>(1, 1)),
+            QuadVertex(position: SIMD3<Float>(-0.5,  0.5, 0), texCoord: SIMD2<Float>(0, 0)),
+            QuadVertex(position: SIMD3<Float>( 0.5,  0.5, 0), texCoord: SIMD2<Float>(1, 0))
+        ]
+        self.quadBuffer = device.makeBuffer(
+            bytes: quadVerts,
+            length: MemoryLayout<QuadVertex>.stride * quadVerts.count,
+            options: .storageModeShared
+        )
+
+        let cursorVerts = Self.makeCubeVertices(halfSize: 0.012, solidColor: SIMD4<Float>(1.0, 0.95, 0.2, 1.0))
+        self.cursorBuffer = device.makeBuffer(
+            bytes: cursorVerts,
+            length: MemoryLayout<ColorVertex>.stride * cursorVerts.count,
             options: .storageModeShared
         )
 
@@ -215,13 +251,19 @@ public final class Renderer: NSObject, MTKViewDelegate {
         let drawableSize = SIMD2<Float>(Float(view.drawableSize.width), Float(view.drawableSize.height))
         let frame = arManager.currentFrame()
         let pose = arManager.currentHeadPose()
+        let motion = arManager.currentMotionTelemetry()
         let handOut = handTracker.currentOutput()
         let settings = stereoSettings.get()
+
+        windowManager.updatePointer(headPose: pose, hand3D: handOut.hands3D.first)
+        onFrameTick?(pose, motion, now)
 
         if !testCubeAnchored && pose.trackingHealth.isUsablePosition {
             testCubePosition = pose.position + pose.forward * 1.2
             testCubeAnchored = true
         }
+
+        let windows = windowManager.allVisibleWindows()
 
         if settings.stereoEnabled {
             let scale = settings.internalResolutionScale
@@ -265,82 +307,54 @@ public final class Renderer: NSObject, MTKViewDelegate {
                             )
                         }
 
-                        if showTestCube {
-                            let viewMat = StereoMath.eyeViewMatrix(
-                                headTransform: pose.transform,
-                                eye: eye,
-                                ipdMeters: settings.ipdMeters
-                            )
-                            let projMat = StereoMath.projectionMatrix(
-                                intrinsics: pose.intrinsics,
-                                imageSize: SIMD2<Float>(Float(pose.imageResolution.x), Float(pose.imageResolution.y)),
-                                viewportSize: eyeSize
-                            )
-                            encodeTestCube(
-                                encoder: encoder,
-                                viewProjection: projMat * viewMat,
-                                pipeline: color3DOffscreenPipeline,
-                                useDepth: true
-                            )
-                        }
+                        let viewMat = StereoMath.eyeViewMatrix(
+                            headTransform: pose.transform,
+                            eye: eye,
+                            ipdMeters: settings.ipdMeters
+                        )
+                        let projMat = StereoMath.projectionMatrix(
+                            intrinsics: pose.intrinsics,
+                            imageSize: SIMD2<Float>(Float(pose.imageResolution.x), Float(pose.imageResolution.y)),
+                            viewportSize: eyeSize
+                        )
+                        let vpMat = projMat * viewMat
 
+                        if showTestCube && windows.isEmpty {
+                            encodeTestCube(encoder: encoder, viewProjection: vpMat, pipeline: color3DOffscreenPipeline, useDepth: true)
+                        }
+                        encodeWindows(encoder: encoder, windows: windows, viewProjection: vpMat, quadPipeline: quad3DOffscreenPipeline, cursorPipeline: color3DOffscreenPipeline, useDepth: true)
+
+                        // Draw hands on top of windows.
                         if let frame {
-                            encodeHands(
-                                encoder: encoder,
-                                hands: handOut.hands2D,
-                                handOut: handOut,
-                                imageSize: frame.imageResolution,
-                                viewportSize: eyeSize
-                            )
+                            encodeHands(encoder: encoder, hands: handOut.hands2D, handOut: handOut, imageSize: frame.imageResolution, viewportSize: eyeSize)
                         }
                     }
                     encoder.endEncoding()
                 }
 
-                // Post-pass: barrel lens distortion onto screen drawable
                 if let screenEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: screenDesc) {
-                    lensDistortion.encode(
-                        encoder: screenEncoder,
-                        sourceTexture: eyeAtlas,
-                        settings: settings,
-                        viewportSize: drawableSize
-                    )
+                    lensDistortion.encode(encoder: screenEncoder, sourceTexture: eyeAtlas, settings: settings, viewportSize: drawableSize)
                     screenEncoder.endEncoding()
                 }
             }
         } else {
-            // Single-screen mono mode
             if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: screenDesc) {
                 if let frame {
-                    passthrough.encode(
-                        encoder: encoder,
-                        pixelBuffer: frame.pixelBuffer,
-                        imageSize: frame.imageResolution,
-                        viewportSize: drawableSize
-                    )
+                    passthrough.encode(encoder: encoder, pixelBuffer: frame.pixelBuffer, imageSize: frame.imageResolution, viewportSize: drawableSize)
                 }
-                if showTestCube {
-                    let viewMat = simd_inverse(pose.transform)
-                    let projMat = StereoMath.projectionMatrix(
-                        intrinsics: pose.intrinsics,
-                        imageSize: SIMD2<Float>(Float(pose.imageResolution.x), Float(pose.imageResolution.y)),
-                        viewportSize: drawableSize
-                    )
-                    encodeTestCube(
-                        encoder: encoder,
-                        viewProjection: projMat * viewMat,
-                        pipeline: color3DPipeline,
-                        useDepth: false
-                    )
+                let viewMat = simd_inverse(pose.transform)
+                let projMat = StereoMath.projectionMatrix(
+                    intrinsics: pose.intrinsics,
+                    imageSize: SIMD2<Float>(Float(pose.imageResolution.x), Float(pose.imageResolution.y)),
+                    viewportSize: drawableSize
+                )
+                let vpMat = projMat * viewMat
+                if showTestCube && windows.isEmpty {
+                    encodeTestCube(encoder: encoder, viewProjection: vpMat, pipeline: color3DPipeline, useDepth: false)
                 }
+                encodeWindows(encoder: encoder, windows: windows, viewProjection: vpMat, quadPipeline: quad3DPipeline, cursorPipeline: color3DPipeline, useDepth: false)
                 if let frame {
-                    encodeHands(
-                        encoder: encoder,
-                        hands: handOut.hands2D,
-                        handOut: handOut,
-                        imageSize: frame.imageResolution,
-                        viewportSize: drawableSize
-                    )
+                    encodeHands(encoder: encoder, hands: handOut.hands2D, handOut: handOut, imageSize: frame.imageResolution, viewportSize: drawableSize)
                 }
                 encoder.endEncoding()
             }
@@ -351,7 +365,6 @@ public final class Renderer: NSObject, MTKViewDelegate {
 
         if metricsAccumulator >= 0.1 {
             metricsAccumulator = 0
-            let motion = arManager.currentMotionTelemetry()
             let thermal = Self.thermalName(ProcessInfo.processInfo.thermalState)
             let depth = handOut.hands3D.first?.estimatedDepthMeters ?? 0
             let snap = DebugSnapshot(
@@ -364,12 +377,47 @@ public final class Renderer: NSObject, MTKViewDelegate {
                 accelG: motion.totalAccelerationG,
                 gyroRadS: motion.rotationRate,
                 relativeAltitudeM: motion.relativeAltitudeMeters,
-                bodyState: "standing",
+                bodyState: currentBodyState,
                 headHeightM: pose.position.y,
                 handDepthM: depth
             )
             DispatchQueue.main.async { [weak self] in
                 self?.onMetricsUpdate?(snap)
+            }
+        }
+    }
+
+    private func encodeWindows(
+        encoder: MTLRenderCommandEncoder,
+        windows: [Window3D],
+        viewProjection: simd_float4x4,
+        quadPipeline: MTLRenderPipelineState?,
+        cursorPipeline: MTLRenderPipelineState?,
+        useDepth: Bool
+    ) {
+        guard !windows.isEmpty, let quadPipeline, let quadBuffer else { return }
+        if useDepth, let depthState {
+            encoder.setDepthStencilState(depthState)
+        }
+
+        for win in windows {
+            guard let tex = win.texture else { continue }
+            var uniforms = SceneUniforms(mvp: viewProjection * win.modelMatrix)
+            encoder.setRenderPipelineState(quadPipeline)
+            encoder.setVertexBuffer(quadBuffer, offset: 0, index: 0)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<SceneUniforms>.stride, index: 1)
+            encoder.setFragmentTexture(tex, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+            if let uv = win.cursorUV, let cursorPipeline, let cursorBuffer {
+                let localX = (uv.x - 0.5) * win.width
+                let localY = (0.5 - uv.y) * win.height
+                let worldCursor = win.position + win.right * localX + win.up * localY + simd_normalize(simd_cross(win.right, win.up)) * 0.015
+                var cUniforms = SceneUniforms(mvp: viewProjection * StereoMath.modelMatrix(position: worldCursor))
+                encoder.setRenderPipelineState(cursorPipeline)
+                encoder.setVertexBuffer(cursorBuffer, offset: 0, index: 0)
+                encoder.setVertexBytes(&cUniforms, length: MemoryLayout<SceneUniforms>.stride, index: 1)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 36)
             }
         }
     }
@@ -478,7 +526,7 @@ public final class Renderer: NSObject, MTKViewDelegate {
         }
     }
 
-    private static func makeCubeVertices(halfSize s: Float) -> [ColorVertex] {
+    private static func makeCubeVertices(halfSize s: Float, solidColor: SIMD4<Float>? = nil) -> [ColorVertex] {
         let p0 = SIMD3<Float>(-s, -s,  s)
         let p1 = SIMD3<Float>( s, -s,  s)
         let p2 = SIMD3<Float>( s,  s,  s)
@@ -489,22 +537,23 @@ public final class Renderer: NSObject, MTKViewDelegate {
         let p7 = SIMD3<Float>(-s,  s, -s)
 
         func quad(_ a: SIMD3<Float>, _ b: SIMD3<Float>, _ c: SIMD3<Float>, _ d: SIMD3<Float>, _ col: SIMD4<Float>) -> [ColorVertex] {
-            [
-                ColorVertex(position: a, color: col),
-                ColorVertex(position: b, color: col),
-                ColorVertex(position: c, color: col),
-                ColorVertex(position: a, color: col),
-                ColorVertex(position: c, color: col),
-                ColorVertex(position: d, color: col)
+            let useCol = solidColor ?? col
+            return [
+                ColorVertex(position: a, color: useCol),
+                ColorVertex(position: b, color: useCol),
+                ColorVertex(position: c, color: useCol),
+                ColorVertex(position: a, color: useCol),
+                ColorVertex(position: c, color: useCol),
+                ColorVertex(position: d, color: useCol)
             ]
         }
 
-        return quad(p0, p1, p2, p3, SIMD4<Float>(0.2, 0.75, 1.0, 0.92))  // Front
-             + quad(p5, p4, p7, p6, SIMD4<Float>(1.0, 0.45, 0.2, 0.92))  // Back
-             + quad(p4, p0, p3, p7, SIMD4<Float>(0.25, 0.95, 0.55, 0.92)) // Left
-             + quad(p1, p5, p6, p2, SIMD4<Float>(0.95, 0.3, 0.65, 0.92)) // Right
-             + quad(p3, p2, p6, p7, SIMD4<Float>(1.0, 0.9, 0.25, 0.92))  // Top
-             + quad(p4, p5, p1, p0, SIMD4<Float>(0.6, 0.35, 1.0, 0.92))  // Bottom
+        return quad(p0, p1, p2, p3, SIMD4<Float>(0.2, 0.75, 1.0, 0.92))
+             + quad(p5, p4, p7, p6, SIMD4<Float>(1.0, 0.45, 0.2, 0.92))
+             + quad(p4, p0, p3, p7, SIMD4<Float>(0.25, 0.95, 0.55, 0.92))
+             + quad(p1, p5, p6, p2, SIMD4<Float>(0.95, 0.3, 0.65, 0.92))
+             + quad(p3, p2, p6, p7, SIMD4<Float>(1.0, 0.9, 0.25, 0.92))
+             + quad(p4, p5, p1, p0, SIMD4<Float>(0.6, 0.35, 1.0, 0.92))
     }
 
     private static func thermalName(_ state: ProcessInfo.ThermalState) -> String {

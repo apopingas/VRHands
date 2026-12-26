@@ -6,6 +6,7 @@ public struct MetalView: UIViewRepresentable {
     public let arManager: ARSessionManager
     public let handTracker: HandTracker
     public let stereoSettings: StereoCameraSettingsStore
+    public let windowManager: WindowManager
     public let onRendererReady: ((Renderer) -> Void)?
     public let onMetricsUpdate: (DebugSnapshot) -> Void
 
@@ -13,12 +14,14 @@ public struct MetalView: UIViewRepresentable {
         arManager: ARSessionManager,
         handTracker: HandTracker,
         stereoSettings: StereoCameraSettingsStore,
+        windowManager: WindowManager,
         onRendererReady: ((Renderer) -> Void)? = nil,
         onMetricsUpdate: @escaping (DebugSnapshot) -> Void
     ) {
         self.arManager = arManager
         self.handTracker = handTracker
         self.stereoSettings = stereoSettings
+        self.windowManager = windowManager
         self.onRendererReady = onRendererReady
         self.onMetricsUpdate = onMetricsUpdate
     }
@@ -35,7 +38,8 @@ public struct MetalView: UIViewRepresentable {
             metalView: mtkView,
             arManager: arManager,
             handTracker: handTracker,
-            stereoSettings: stereoSettings
+            stereoSettings: stereoSettings,
+            windowManager: windowManager
         ) {
             renderer.onMetricsUpdate = onMetricsUpdate
             mtkView.delegate = renderer
