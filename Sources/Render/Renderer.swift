@@ -34,6 +34,7 @@ public final class Renderer: NSObject, MTKViewDelegate {
     public var onMetricsUpdate: ((DebugSnapshot) -> Void)?
     private var metricsAccumulator: Double = 0
 
+    @MainActor
     public init?(
         metalView: MTKView,
         arManager: ARSessionManager,
@@ -117,8 +118,9 @@ public final class Renderer: NSObject, MTKViewDelegate {
             return
         }
 
-        commandBuffer.addCompletedHandler { [weak self] _ in
-            self?.inFlightSemaphore.signal()
+        let semaphore = inFlightSemaphore
+        commandBuffer.addCompletedHandler { _ in
+            semaphore.signal()
         }
 
         let drawableSize = SIMD2<Float>(Float(view.drawableSize.width), Float(view.drawableSize.height))

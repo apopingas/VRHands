@@ -52,4 +52,3 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationLandscapeRight
         UIStatusBarHidden: true
-        UIRequiresFullScreen: true

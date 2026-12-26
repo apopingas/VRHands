@@ -61,9 +61,7 @@ public final class HandTracker: @unchecked Sendable {
             guard let self else { return }
             let start = CFAbsoluteTimeGetCurrent()
             defer {
-                self.lock.lock()
-                self.isProcessing = false
-                self.lock.unlock()
+                self.finishProcessing()
             }
 
             do {
@@ -122,13 +120,23 @@ public final class HandTracker: @unchecked Sendable {
                     averageConfidence: avgConf,
                     timestamp: timestamp
                 )
-                self.lock.lock()
-                self.latestOutput = output
-                self.lock.unlock()
+                self.storeOutput(output)
             } catch {
                 self.logger.debug("Hand pose detection error: \(error.localizedDescription)")
             }
         }
+    }
+
+    private func finishProcessing() {
+        lock.lock()
+        isProcessing = false
+        lock.unlock()
+    }
+
+    private func storeOutput(_ output: HandTrackingOutput) {
+        lock.lock()
+        latestOutput = output
+        lock.unlock()
     }
 
     private static func mapJointName(_ name: HumanHandPoseObservation.JointName) -> HandJointName? {
