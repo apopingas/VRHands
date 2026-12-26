@@ -8,30 +8,57 @@ import VRHandsCore
 
 public struct HandTrackingOutput: Sendable {
     public let hands2D: [HandSkeleton2D]
+    public let hands3D: [HandSkeleton3D]
+    public let events: [GestureEvent]
+    public let leftPinch: PinchState
+    public let rightPinch: PinchState
+    public let palmMenuProgress: Float
     public let latencyMs: Double
     public let averageConfidence: Float
     public let timestamp: TimeInterval
+
+    public static let empty = HandTrackingOutput(
+        hands2D: [],
+        hands3D: [],
+        events: [],
+        leftPinch: .idle,
+        rightPinch: .idle,
+        palmMenuProgress: 0,
+        latencyMs: 0,
+        averageConfidence: 0,
+        timestamp: 0
+    )
 }
 
-/// Runs Vision's DetectHumanHandPoseRequest off the render thread, dropping frames if busy.
+/// Runs Vision's DetectHumanHandPoseRequest off the render thread, applies One Euro filtering,
+/// monocular depth estimation, and pinch/palm gesture recognition.
 public final class HandTracker: @unchecked Sendable {
     private let logger = Logger(subsystem: "com.ejemplo.vrhands", category: "HandTracker")
     private let lock = NSLock()
     private var isProcessing = false
     private var lastDispatchTimestamp: TimeInterval = 0
     private var targetHz: Double = 30.0
-    private var latestOutput = HandTrackingOutput(
-        hands2D: [],
-        latencyMs: 0,
-        averageConfidence: 0,
-        timestamp: 0
-    )
+    private var latestOutput = HandTrackingOutput.empty
+
+    private var leftFilter = HandSkeleton2DFilter(minCutoff: 1.5, beta: 0.04, dCutoff: 1.0)
+    private var rightFilter = HandSkeleton2DFilter(minCutoff: 1.5, beta: 0.04, dCutoff: 1.0)
+    private var depthEstimator = HandDepthEstimator()
+    private var gestureRecognizer = GestureRecognizer()
+    private var pendingCalibration = false
+
+    public var onGestureEvents: (@Sendable ([GestureEvent]) -> Void)?
 
     public init() {}
 
     public func setTargetHz(_ hz: Double) {
         lock.lock()
         targetHz = max(5.0, min(60.0, hz))
+        lock.unlock()
+    }
+
+    public func requestDepthCalibration40cm() {
+        lock.lock()
+        pendingCalibration = true
         lock.unlock()
     }
 
@@ -55,6 +82,9 @@ public final class HandTracker: @unchecked Sendable {
         lock.unlock()
 
         let pixelBufferBox = SendablePixelBuffer(frame.pixelBuffer)
+        let cameraTransform = frame.cameraTransform
+        let intrinsics = frame.intrinsics
+        let imageSize = frame.imageResolution
         let timestamp = frame.timestamp
 
         Task.detached(priority: .userInitiated) { [weak self] in
@@ -72,8 +102,8 @@ public final class HandTracker: @unchecked Sendable {
                     orientation: orientation
                 )
 
-                var hands: [HandSkeleton2D] = []
-                hands.reserveCapacity(observations.count)
+                var rawHands: [HandSkeleton2D] = []
+                rawHands.reserveCapacity(observations.count)
                 var confidenceSum: Float = 0
                 var confidenceCount = 0
 
@@ -104,7 +134,7 @@ public final class HandTracker: @unchecked Sendable {
                     case .right: chirality = .right
                     default: chirality = .unknown
                     }
-                    hands.append(HandSkeleton2D(
+                    rawHands.append(HandSkeleton2D(
                         chirality: chirality,
                         joints: mapped,
                         timestamp: timestamp
@@ -114,13 +144,18 @@ public final class HandTracker: @unchecked Sendable {
                 let latencyMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
                 let avgConf = confidenceCount > 0 ? confidenceSum / Float(confidenceCount) : 0
 
-                let output = HandTrackingOutput(
-                    hands2D: hands,
+                let output = self.updateTrackingPipeline(
+                    rawHands: rawHands,
+                    intrinsics: intrinsics,
+                    cameraTransform: cameraTransform,
+                    imageSize: imageSize,
                     latencyMs: latencyMs,
                     averageConfidence: avgConf,
                     timestamp: timestamp
                 )
-                self.storeOutput(output)
+                if !output.events.isEmpty {
+                    self.onGestureEvents?(output.events)
+                }
             } catch {
                 self.logger.debug("Hand pose detection error: \(error.localizedDescription)")
             }
@@ -133,10 +168,77 @@ public final class HandTracker: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func storeOutput(_ output: HandTrackingOutput) {
+    private func updateTrackingPipeline(
+        rawHands: [HandSkeleton2D],
+        intrinsics: simd_float3x3,
+        cameraTransform: simd_float4x4,
+        imageSize: SIMD2<Int>,
+        latencyMs: Double,
+        averageConfidence: Float,
+        timestamp: TimeInterval
+    ) -> HandTrackingOutput {
         lock.lock()
+        defer { lock.unlock() }
+
+        var smoothed2D: [HandSkeleton2D] = []
+        smoothed2D.reserveCapacity(rawHands.count)
+        var hands3D: [HandSkeleton3D] = []
+        hands3D.reserveCapacity(rawHands.count)
+
+        var sawLeft = false
+        var sawRight = false
+
+        for hand in rawHands {
+            let filtered: HandSkeleton2D
+            if hand.chirality == .left {
+                sawLeft = true
+                filtered = leftFilter.filter(hand)
+            } else {
+                sawRight = true
+                filtered = rightFilter.filter(hand)
+            }
+            smoothed2D.append(filtered)
+
+            if pendingCalibration {
+                let sizeF = SIMD2<Float>(Float(max(imageSize.x, 1)), Float(max(imageSize.y, 1)))
+                let ok = depthEstimator.calibrate(
+                    skeleton: filtered,
+                    fx: intrinsics.columns.0.x,
+                    imageSize: sizeF,
+                    knownDistanceMeters: 0.40
+                )
+                if ok {
+                    pendingCalibration = false
+                }
+            }
+
+            if let h3d = depthEstimator.unprojectToWorld(
+                skeleton: filtered,
+                intrinsics: intrinsics,
+                cameraTransform: cameraTransform,
+                imageSize: imageSize
+            ) {
+                hands3D.append(h3d)
+            }
+        }
+
+        if !sawLeft { leftFilter.reset() }
+        if !sawRight { rightFilter.reset() }
+
+        let events = gestureRecognizer.update(hands: smoothed2D, timestamp: timestamp)
+        let output = HandTrackingOutput(
+            hands2D: smoothed2D,
+            hands3D: hands3D,
+            events: events,
+            leftPinch: gestureRecognizer.leftPinch,
+            rightPinch: gestureRecognizer.rightPinch,
+            palmMenuProgress: gestureRecognizer.palmMenuProgress(at: timestamp),
+            latencyMs: latencyMs,
+            averageConfidence: averageConfidence,
+            timestamp: timestamp
+        )
         latestOutput = output
-        lock.unlock()
+        return output
     }
 
     private static func mapJointName(_ name: HumanHandPoseObservation.JointName) -> HandJointName? {

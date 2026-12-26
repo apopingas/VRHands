@@ -151,6 +151,7 @@ public final class Renderer: NSObject, MTKViewDelegate {
             let pose = arManager.currentHeadPose()
             let motion = arManager.currentMotionTelemetry()
             let thermal = Self.thermalName(ProcessInfo.processInfo.thermalState)
+            let depth = handOut.hands3D.first?.estimatedDepthMeters ?? 0
             let snap = DebugSnapshot(
                 fps: smoothedFPS,
                 visionLatencyMs: handOut.latencyMs,
@@ -163,7 +164,7 @@ public final class Renderer: NSObject, MTKViewDelegate {
                 relativeAltitudeM: motion.relativeAltitudeMeters,
                 bodyState: "standing",
                 headHeightM: pose.position.y,
-                handDepthM: 0
+                handDepthM: depth
             )
             DispatchQueue.main.async { [weak self] in
                 self?.onMetricsUpdate?(snap)
@@ -204,11 +205,15 @@ public final class Renderer: NSObject, MTKViewDelegate {
             return SIMD2<Float>(viewU * 2.0 - 1.0, 1.0 - viewV * 2.0)
         }
 
+        let handOut = handTracker.currentOutput()
         var lineCount = 0
         for hand in hands {
-            let boneColor: SIMD4<Float> = hand.chirality == .left
-                ? SIMD4<Float>(0.2, 0.85, 1.0, 0.9)
-                : SIMD4<Float>(0.3, 1.0, 0.55, 0.9)
+            let isPinching = hand.chirality == .left ? handOut.leftPinch.isPinching : handOut.rightPinch.isPinching
+            let boneColor: SIMD4<Float> = isPinching
+                ? SIMD4<Float>(1.0, 0.35, 0.1, 0.95)
+                : (hand.chirality == .left
+                    ? SIMD4<Float>(0.2, 0.85, 1.0, 0.9)
+                    : SIMD4<Float>(0.3, 1.0, 0.55, 0.9))
             for (aName, bName) in handBoneConnections {
                 guard lineCount + 2 <= maxOverlayVertices,
                       let a = hand.joints[aName],
@@ -224,13 +229,17 @@ public final class Renderer: NSObject, MTKViewDelegate {
         let pointStart = lineCount
         var pointCount = 0
         for hand in hands {
-            let jointColor = SIMD4<Float>(1.0, 0.95, 0.3, 1.0)
+            let isPinching = hand.chirality == .left ? handOut.leftPinch.isPinching : handOut.rightPinch.isPinching
             for (name, joint) in hand.joints {
                 guard pointStart + pointCount < maxOverlayVertices else { break }
-                let size: Float = (name == .thumbTip || name == .indexTip) ? 18.0 : 12.0
+                let isTip = (name == .thumbTip || name == .indexTip)
+                let size: Float = isTip ? (isPinching ? 24.0 : 18.0) : 12.0
+                let color = (isTip && isPinching)
+                    ? SIMD4<Float>(1.0, 0.2, 0.6, 1.0)
+                    : SIMD4<Float>(1.0, 0.95, 0.3, 1.0)
                 ptr[pointStart + pointCount] = OverlayVertex(
                     positionNDC: toNDC(joint.position),
-                    color: jointColor,
+                    color: color,
                     pointSize: size
                 )
                 pointCount += 1

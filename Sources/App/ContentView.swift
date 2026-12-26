@@ -11,7 +11,7 @@ public final class VRSessionController: ObservableObject, InputProvider {
 
     public var headPose: HeadPose { arManager.currentHeadPose() }
     public var hands2D: [HandSkeleton2D] { handTracker.currentOutput().hands2D }
-    public var hands3D: [HandSkeleton3D] { [] }
+    public var hands3D: [HandSkeleton3D] { handTracker.currentOutput().hands3D }
     public var motionTelemetry: MotionTelemetry { arManager.currentMotionTelemetry() }
     public var bodyMotionState: BodyMotionState { .standing }
     public var visionLatencyMs: Double { handTracker.currentOutput().latencyMs }
@@ -59,13 +59,22 @@ public struct ContentView: View {
                     .padding(.vertical, 5)
                     .background(.black.opacity(0.65), in: Capsule())
                     .foregroundStyle(.white)
+
+                    Button("Calibrar 40 cm") {
+                        controller.handTracker.requestDepthCalibration40cm()
+                    }
+                    .font(.caption.bold())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.blue.opacity(0.75), in: Capsule())
+                    .foregroundStyle(.white)
                 }
 
                 if controller.showDebug {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(String(format: "FPS: %.0f  |  Vision: %.1f ms", controller.metrics.fps, controller.metrics.visionLatencyMs))
                         Text(String(format: "Manos: %d  |  Conf: %.2f  |  Térmico: %@", controller.metrics.handCount, controller.metrics.handConfidence, controller.metrics.thermalState))
-                        Text("Tracking: \(controller.metrics.trackingStatus)")
+                        Text(String(format: "Prof. mano: %.0f cm  |  Tracking: %@", controller.metrics.handDepthM * 100, controller.metrics.trackingStatus))
                         Text(String(format: "CoreMotion |a|: %.2f g  gyro: (%.2f, %.2f, %.2f)", controller.metrics.accelG, controller.metrics.gyroRadS.x, controller.metrics.gyroRadS.y, controller.metrics.gyroRadS.z))
                         Text(String(format: "Altitud rel: %.2f m  |  H cabeza: %.2f m", controller.metrics.relativeAltitudeM, controller.metrics.headHeightM))
                     }
