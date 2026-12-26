@@ -125,14 +125,14 @@ public struct BodyMotionDetector: Sendable {
             return events
         }
 
-        // Jump detection: upward impulse -> free fall -> ARKit height rise.
+        // Jump detection: upward impulse (while grounded/pushing off) -> free fall -> ARKit height rise.
+        let totalG = telemetry.totalAccelerationG
         let upwardAccel = simd_dot(telemetry.userAcceleration, -simd_normalize(telemetry.gravity))
-        if upwardAccel > config.jumpImpulseThresholdG {
+        if totalG >= config.jumpFreeFallThresholdG && upwardAccel > config.jumpImpulseThresholdG {
             lastImpulseTime = timestamp
             preJumpHeight = height
         }
 
-        let totalG = telemetry.totalAccelerationG
         if totalG < config.jumpFreeFallThresholdG {
             if freeFallStart == nil {
                 freeFallStart = timestamp
