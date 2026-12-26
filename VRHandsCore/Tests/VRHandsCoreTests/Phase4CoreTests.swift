@@ -54,13 +54,15 @@ final class Phase4CoreTests: XCTestCase {
         var detector = BodyMotionDetector()
         detector.recalibrateNow(currentHeightMeters: 1.70)
 
+        // Takeoff push-off: accelerometer feels > 1g (gravity (0,-1,0) + userAccel (0,-0.9,0) = 1.9g)
         let impulse = MotionTelemetry(
-            userAcceleration: SIMD3<Float>(0, 0.9, 0),
+            userAcceleration: SIMD3<Float>(0, -0.9, 0),
             gravity: SIMD3<Float>(0, -1, 0),
             rotationRate: .zero
         )
         _ = detector.update(headPosition: SIMD3<Float>(0, 1.70, 0), telemetry: impulse, timestamp: 0.0)
 
+        // Free fall: accelerometer feels ~0g (gravity (0,-1,0) + userAccel (0,+0.95,0) = 0.05g)
         let freeFall = MotionTelemetry(
             userAcceleration: SIMD3<Float>(0, 0.95, 0),
             gravity: SIMD3<Float>(0, -1, 0),
