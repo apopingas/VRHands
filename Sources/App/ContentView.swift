@@ -5,9 +5,12 @@ import VRHandsCore
 public final class VRSessionController: ObservableObject, InputProvider {
     public let arManager = ARSessionManager()
     public let handTracker = HandTracker()
+    public let stereoSettings = StereoCameraSettingsStore()
+    public weak var renderer: Renderer?
 
     @Published public var metrics = DebugSnapshot.empty
     @Published public var showDebug = true
+    @Published public var stereoEnabled = true
 
     public var headPose: HeadPose { arManager.currentHeadPose() }
     public var hands2D: [HandSkeleton2D] { handTracker.currentOutput().hands2D }
@@ -19,10 +22,16 @@ public final class VRSessionController: ObservableObject, InputProvider {
     public var thermalStateDescription: String { metrics.thermalState }
 
     public init() {
+        stereoEnabled = stereoSettings.get().stereoEnabled
         let tracker = handTracker
         arManager.onFrameCaptured = { frame in
             tracker.process(frame: frame, orientation: .up)
         }
+    }
+
+    public func toggleStereo() {
+        stereoEnabled.toggle()
+        stereoSettings.update { $0.stereoEnabled = stereoEnabled }
     }
 
     public func start() {
@@ -43,7 +52,11 @@ public struct ContentView: View {
         ZStack(alignment: .topLeading) {
             MetalView(
                 arManager: controller.arManager,
-                handTracker: controller.handTracker
+                handTracker: controller.handTracker,
+                stereoSettings: controller.stereoSettings,
+                onRendererReady: { renderer in
+                    controller.renderer = renderer
+                }
             ) { snapshot in
                 controller.metrics = snapshot
             }
@@ -58,6 +71,24 @@ public struct ContentView: View {
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
                     .background(.black.opacity(0.65), in: Capsule())
+                    .foregroundStyle(.white)
+
+                    Button(controller.stereoEnabled ? "Modo Mono" : "Modo VR") {
+                        controller.toggleStereo()
+                    }
+                    .font(.caption.bold())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.purple.opacity(0.75), in: Capsule())
+                    .foregroundStyle(.white)
+
+                    Button("Anclar cubo") {
+                        controller.renderer?.anchorTestCubeInFrontOfHead()
+                    }
+                    .font(.caption.bold())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.teal.opacity(0.75), in: Capsule())
                     .foregroundStyle(.white)
 
                     Button("Calibrar 40 cm") {

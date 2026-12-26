@@ -5,15 +5,21 @@ import VRHandsCore
 public struct MetalView: UIViewRepresentable {
     public let arManager: ARSessionManager
     public let handTracker: HandTracker
+    public let stereoSettings: StereoCameraSettingsStore
+    public let onRendererReady: ((Renderer) -> Void)?
     public let onMetricsUpdate: (DebugSnapshot) -> Void
 
     public init(
         arManager: ARSessionManager,
         handTracker: HandTracker,
+        stereoSettings: StereoCameraSettingsStore,
+        onRendererReady: ((Renderer) -> Void)? = nil,
         onMetricsUpdate: @escaping (DebugSnapshot) -> Void
     ) {
         self.arManager = arManager
         self.handTracker = handTracker
+        self.stereoSettings = stereoSettings
+        self.onRendererReady = onRendererReady
         self.onMetricsUpdate = onMetricsUpdate
     }
 
@@ -28,11 +34,13 @@ public struct MetalView: UIViewRepresentable {
         if let renderer = Renderer(
             metalView: mtkView,
             arManager: arManager,
-            handTracker: handTracker
+            handTracker: handTracker,
+            stereoSettings: stereoSettings
         ) {
             renderer.onMetricsUpdate = onMetricsUpdate
             mtkView.delegate = renderer
             context.coordinator.renderer = renderer
+            onRendererReady?(renderer)
         }
         return mtkView
     }
