@@ -1,0 +1,57 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode 27
+        run: |
+          if [ -d "/Applications/Xcode_27.app" ]; then
+            sudo xcode-select -s /Applications/Xcode_27.app
+          elif [ -d "/Applications/Xcode.app" ]; then
+            sudo xcode-select -s /Applications/Xcode.app
+          fi
+          xcode-select -p
+          xcodebuild -version
+          swift --version
+
+      - name: Run VRHandsCore unit tests
+        run: swift test --package-path VRHandsCore
+
+      - name: Install XcodeGen and generate project
+        run: |
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen
+
+      - name: Build unsigned Release app
+        run: |
+          xcodebuild -project VRHands.xcodeproj \
+            -scheme VRHands \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          rm -rf Payload VRHands.ipa
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/VRHands.app Payload/
+          zip -r VRHands.ipa Payload
+          ls -lh VRHands.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VRHands
+          path: VRHands.ipa
+          retention-days: 30
